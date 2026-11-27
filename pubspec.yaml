@@ -1,0 +1,38 @@
+name: my_radio_app
+description: "A simple radio application for listening to favorite channel."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  audio_session: ^0.1.25
+  flutter:
+    sdk: flutter
+
+  # 音訊串流核心套件
+  just_audio: ^0.9.44
+  volume_controller: ^3.5.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+  
+  # 自動生成 App 圖示的套件
+  flutter_launcher_icons: ^0.13.1
+
+# Flutter Launcher Icons 詳細設定
+flutter_launcher_icons:
+  android: "launcher_icon"
+  ios: false
+  # 這裡指定你存放原始 1024x1024 圖示的路徑與檔名
+  image_path: "assets/images/app_icon.png"
+
+flutter:
+  uses-material-design: true
+
+  # 宣告 assets 資料夾底下的所有資源（這樣 background.jpg 和 app_icon.png 都會被讀取到）
+  assets:
+    - assets/images/
