@@ -13,6 +13,7 @@ dependencies:
 
   # 音訊串流核心套件
   just_audio: ^0.9.44
+  shared_preferences: ^2.5.5
   volume_controller: ^3.5.0
 
 dev_dependencies:
