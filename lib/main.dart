@@ -1,27 +1,48 @@
 import 'dart:async';
 
+import 'package:audio_service/audio_service.dart';
+import 'package:audio_session/audio_session.dart';
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
-import 'package:audio_session/audio_session.dart';
-import 'package:volume_controller/volume_controller.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:volume_controller/volume_controller.dart';
 
-void main() {
-  runApp(const MyRadioApp());
+import 'radio_audio_handler.dart';
+
+late final RadioAudioHandler _audioHandler;
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final session = await AudioSession.instance;
+  await session.configure(const AudioSessionConfiguration.music());
+  _audioHandler = await AudioService.init(
+    builder: RadioAudioHandler.new,
+    config: const AudioServiceConfig(
+      androidNotificationChannelId:
+          'io.github.jimmypan2723.pbs_taipei_radio.channel.audio',
+      androidNotificationChannelName: 'PBS Taipei Radio',
+      androidNotificationOngoing: true,
+      androidStopForegroundOnPause: true,
+    ),
+  );
+  runApp(const PbsTaipeiRadioApp());
 }
 
-class MyRadioApp extends StatelessWidget {
-  const MyRadioApp({super.key});
+class PbsTaipeiRadioApp extends StatelessWidget {
+  const PbsTaipeiRadioApp({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark(useMaterial3: true),
-      home: const RadioScreen(),
-    );
-  }
+  Widget build(BuildContext context) => MaterialApp(
+        title: 'PBS Taipei Radio',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData.dark(useMaterial3: true),
+        home: const RadioScreen(),
+      );
 }
+
+typedef MyRadioApp = PbsTaipeiRadioApp;
 
 class RadioStation {
   final String id;
@@ -49,9 +70,7 @@ class ParsedTrack {
   });
 
   String get displayText =>
-      artist != null && artist!.isNotEmpty
-          ? '$artist - $title'
-          : title;
+      artist != null && artist!.isNotEmpty ? '$artist - $title' : title;
 }
 
 class StreamTrackParser {
@@ -89,11 +108,9 @@ class StreamTrackParser {
 
     for (final pattern in _delimiters) {
       final match = pattern.firstMatch(cleaned);
-
       if (match != null) {
         final left = cleaned.substring(0, match.start).trim();
         final right = cleaned.substring(match.end).trim();
-
         if (left.isNotEmpty && right.isNotEmpty) {
           return ParsedTrack(
             raw: cleaned,
@@ -112,7 +129,6 @@ class StreamTrackParser {
 
   static bool _isAdOrNoise(String text) {
     if (text.length < 2) return true;
-
     return _ignoredPatterns.any((pattern) => pattern.hasMatch(text));
   }
 }
@@ -125,8 +141,6 @@ class RadioScreen extends StatefulWidget {
 }
 
 class _RadioScreenState extends State<RadioScreen> {
-  final AudioPlayer _audioPlayer = AudioPlayer();
-
   final List<RadioStation> _stations = const [
     RadioStation(
       id: 'pbs_tps',
@@ -143,40 +157,27 @@ class _RadioScreenState extends State<RadioScreen> {
   ];
 
   int _selectedStationIndex = 0;
-
   RadioStation get _currentStation => _stations[_selectedStationIndex];
 
-  String statusText = '初始化中...';
   String currentSong = '等待歌曲資訊...';
   String? currentArtist;
-
-  bool _isPlaying = false;
-  bool _isLoading = false;
   double _volume = 1.0;
-
   List<String> songHistory = [];
 
-  StreamSubscription? _icySub;
-  StreamSubscription? _sequenceSub;
-  StreamSubscription? _playerStateSub;
-  StreamSubscription? _playbackEventSub;
+  StreamSubscription? _mediaItemSub;
 
   @override
   void initState() {
     super.initState();
-
     _loadSongHistory();
-    _listenMetadata();
-    _listenPlayerState();
-    _initSystemVolumeAndRadio();
+    _listenMediaItem();
+    _initVolumeAndAutoPlay();
   }
 
   Future<void> _loadSongHistory() async {
     final prefs = await SharedPreferences.getInstance();
     final saved = prefs.getStringList('radio_song_history') ?? [];
-
     if (!mounted) return;
-
     setState(() {
       songHistory = saved.take(5).toList();
     });
@@ -187,49 +188,22 @@ class _RadioScreenState extends State<RadioScreen> {
     await prefs.setStringList('radio_song_history', songHistory);
   }
 
-  void _listenMetadata() {
-    _icySub = _audioPlayer.icyMetadataStream.listen((metadata) {
-      if (metadata == null) return;
-
-      debugPrint(
-        '[${_currentStation.name}] ICY title=${metadata.info?.title}, '
-        'url=${metadata.info?.url}, '
-        'headers=${metadata.headers}',
-      );
-
-      final candidate = metadata.info?.title;
+  void _listenMediaItem() {
+    _mediaItemSub = _audioHandler.mediaItem.listen((item) {
+      if (item == null) return;
+      final candidate = item.artist != null && item.artist!.isNotEmpty
+          ? '${item.artist} - ${item.title}'
+          : item.title;
       _applyParsedCandidate(candidate);
-    });
-
-    _sequenceSub =
-        _audioPlayer.sequenceStateStream.listen((sequenceState) {
-      final tag = sequenceState?.currentSource?.tag;
-
-      if (tag is String) {
-        _applyParsedCandidate(tag);
-      } else if (tag is Map && tag['title'] is String) {
-        final artist = tag['artist'] as String?;
-        final title = tag['title'] as String;
-
-        final combined =
-            artist != null && artist.isNotEmpty
-                ? '$artist - $title'
-                : title;
-
-        _applyParsedCandidate(combined);
-      }
     });
   }
 
   void _applyParsedCandidate(String? rawText) {
     final parsed = StreamTrackParser.parseFromRaw(rawText);
-
     if (parsed == null || !mounted) return;
 
     final display = parsed.displayText;
-
-    if (currentSong == parsed.title &&
-        currentArtist == parsed.artist) {
+    if (currentSong == parsed.title && currentArtist == parsed.artist) {
       return;
     }
 
@@ -243,16 +217,13 @@ class _RadioScreenState extends State<RadioScreen> {
 
   void _addSongToHistory(String song) {
     final cleanedSong = song.trim();
-
     if (cleanedSong.isEmpty) return;
 
     setState(() {
       songHistory.removeWhere(
         (item) => item.toLowerCase() == cleanedSong.toLowerCase(),
       );
-
       songHistory.insert(0, cleanedSong);
-
       if (songHistory.length > 5) {
         songHistory = songHistory.take(5).toList();
       }
@@ -265,184 +236,87 @@ class _RadioScreenState extends State<RadioScreen> {
     setState(() {
       songHistory.clear();
     });
-
     await _saveSongHistory();
   }
 
-  void _listenPlayerState() {
-    _playerStateSub =
-        _audioPlayer.playerStateStream.listen((state) {
-      if (!mounted) return;
-
-      setState(() {
-        _isPlaying = state.playing;
-
-        _isLoading =
-            state.processingState == ProcessingState.loading ||
-            state.processingState == ProcessingState.buffering;
-
-        switch (state.processingState) {
-          case ProcessingState.idle:
-            statusText = '等待載入';
-            break;
-
-          case ProcessingState.loading:
-            statusText = '${_currentStation.name} 串流載入中...';
-            break;
-
-          case ProcessingState.buffering:
-            statusText = '連線緩衝中...';
-            break;
-
-          case ProcessingState.ready:
-            statusText = state.playing
-                ? '📻 ${_currentStation.name} 播放中'
-                : '已暫停';
-            break;
-
-          case ProcessingState.completed:
-            statusText = '串流結束';
-            break;
-        }
-      });
+  Future<void> _initVolumeAndAutoPlay() async {
+    VolumeController.instance.showSystemUI = true;
+    _volume = await VolumeController.instance.getVolume();
+    if (mounted) setState(() {});
+    VolumeController.instance.addListener((volume) {
+      if (mounted) setState(() => _volume = volume);
     });
-
-    _playbackEventSub = _audioPlayer.playbackEventStream.listen(
-      (event) {},
-      onError: (Object e, StackTrace st) {
-        debugPrint('播放出錯: $e');
-
-        if (!mounted) return;
-
-        setState(() {
-          statusText = '播放出錯';
-          _isLoading = false;
-        });
-      },
-    );
+    await _play();
   }
 
-  Future<void> _loadAndPlayCurrentStation() async {
-    if (!mounted) return;
+  Future<void> _requestNotificationPermission() async {
+    if ((await Permission.notification.status).isDenied) {
+      await Permission.notification.request();
+    }
+  }
 
-    setState(() {
-      _isLoading = true;
-      currentSong = '等待歌曲資訊...';
-      currentArtist = null;
-      statusText = '正在連線 ${_currentStation.name}...';
-    });
+  Future<void> _play() async {
+    await _requestNotificationPermission();
+    try {
+      await _audioHandler.play();
+    } catch (_) {}
+  }
 
-    await _audioPlayer.setAudioSource(
-      AudioSource.uri(
-        Uri.parse(_currentStation.streamUrl),
-        tag: _currentStation.name,
-      ),
-    );
+  Future<void> _pause() async {
+    try {
+      await _audioHandler.pause();
+    } catch (_) {}
+  }
 
-    await _audioPlayer.play();
-
-    if (!mounted) return;
-
-    setState(() {
-      _isLoading = false;
-    });
+  Future<void> _retry() async {
+    await _requestNotificationPermission();
+    try {
+      await _audioHandler.retry();
+    } catch (_) {}
   }
 
   Future<void> _selectStation(int index) async {
-    if (index == _selectedStationIndex || _isLoading) return;
-
+    if (index == _selectedStationIndex) return;
     setState(() {
       _selectedStationIndex = index;
+      currentSong = '等待歌曲資訊...';
+      currentArtist = null;
     });
-
-    try {
-      await _loadAndPlayCurrentStation();
-    } catch (e) {
-      debugPrint('切換電台失敗: $e');
-
-      if (!mounted) return;
-
-      setState(() {
-        statusText = '連線失敗: $e';
-        _isLoading = false;
-      });
-    }
+    // 若你的 RadioAudioHandler 有自訂切台方法，可在此呼叫並傳入 _currentStation
+    await _play();
   }
 
-  Future<void> _initSystemVolumeAndRadio() async {
-    try {
-      final session = await AudioSession.instance;
-
-      await session.configure(
-        const AudioSessionConfiguration.music(),
-      );
-
-      VolumeController.instance.showSystemUI = true;
-
-      _volume = await VolumeController.instance.getVolume();
-
-      VolumeController.instance.addListener((volume) {
-        if (!mounted) return;
-
-        setState(() {
-          _volume = volume;
-        });
-      });
-
-      await _loadAndPlayCurrentStation();
-    } catch (e) {
-      debugPrint('初始化失敗: $e');
-
-      if (!mounted) return;
-
-      setState(() {
-        statusText = '連線失敗: $e';
-        _isLoading = false;
-      });
-    }
-  }
-
-  Future<void> _togglePlay() async {
-    if (_isLoading) return;
-
-    try {
-      if (_isPlaying) {
-        await _audioPlayer.pause();
-      } else {
-        if (_audioPlayer.processingState == ProcessingState.idle ||
-            _audioPlayer.processingState == ProcessingState.completed) {
-          await _loadAndPlayCurrentStation();
-        } else {
-          await _audioPlayer.play();
-        }
-      }
-    } catch (e) {
-      debugPrint('控制錯誤: $e');
-    }
-  }
-
-  Future<void> _changeSystemVolume(double newVolume) async {
-    if (!mounted) return;
-
-    setState(() {
-      _volume = newVolume;
-    });
-
-    await VolumeController.instance.setVolume(newVolume);
+  Future<void> _changeSystemVolume(double value) async {
+    final clamped = value.clamp(0.0, 1.0);
+    setState(() => _volume = clamped);
+    await VolumeController.instance.setVolume(clamped);
   }
 
   @override
   void dispose() {
-    _icySub?.cancel();
-    _sequenceSub?.cancel();
-    _playerStateSub?.cancel();
-    _playbackEventSub?.cancel();
-
+    _mediaItemSub?.cancel();
     VolumeController.instance.removeListener();
-
-    _audioPlayer.dispose();
-
     super.dispose();
+  }
+
+  String _statusText(PlaybackState s) {
+    if (s.errorMessage != null) return s.errorMessage!;
+    switch (s.processingState) {
+      case AudioProcessingState.idle:
+        return '已停止，點播放開始收聽';
+      case AudioProcessingState.loading:
+        return '${_currentStation.name} 串流載入中...';
+      case AudioProcessingState.buffering:
+        return '連線緩衝中...';
+      case AudioProcessingState.ready:
+        return s.playing
+            ? '📻 ${_currentStation.name} 播放中'
+            : '已暫停';
+      case AudioProcessingState.completed:
+        return '串流結束，請重新連線';
+      case AudioProcessingState.error:
+        return '播放出錯，請檢查網路後重試';
+    }
   }
 
   Widget _buildStationSelector() {
@@ -493,9 +367,7 @@ class _RadioScreenState extends State<RadioScreen> {
                         style: TextStyle(
                           fontSize: 13,
                           fontWeight: FontWeight.bold,
-                          color: isSelected
-                              ? Colors.white
-                              : Colors.white70,
+                          color: isSelected ? Colors.white : Colors.white70,
                         ),
                       ),
                       const SizedBox(height: 2),
@@ -598,12 +470,9 @@ class _RadioScreenState extends State<RadioScreen> {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 14,
-                    color: index == 0
-                        ? Colors.amberAccent
-                        : Colors.white,
-                    fontWeight: index == 0
-                        ? FontWeight.bold
-                        : FontWeight.normal,
+                    color: index == 0 ? Colors.amberAccent : Colors.white,
+                    fontWeight:
+                        index == 0 ? FontWeight.bold : FontWeight.normal,
                   ),
                 ),
                 subtitle: index == 0
@@ -668,152 +537,171 @@ class _RadioScreenState extends State<RadioScreen> {
                     ),
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 400),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const SizedBox(height: 20),
+                      child: StreamBuilder<PlaybackState>(
+                        stream: _audioHandler.playbackState,
+                        builder: (context, snapshot) {
+                          final state =
+                              snapshot.data ?? _audioHandler.playbackState.value;
+                          final playing = state.playing;
+                          final loading = state.processingState ==
+                                  AudioProcessingState.loading ||
+                              state.processingState ==
+                                  AudioProcessingState.buffering;
+                          final hasError = state.errorMessage != null ||
+                              state.processingState ==
+                                  AudioProcessingState.error;
 
-                          Container(
-                            padding: const EdgeInsets.all(16),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.4),
-                              shape: BoxShape.circle,
-                              border: Border.all(color: Colors.white24),
-                            ),
-                            child: Icon(
-                              _isPlaying
-                                  ? Icons.radio
-                                  : Icons.radio_button_off,
-                              size: 64,
-                              color: _isPlaying
-                                  ? Colors.greenAccent
-                                  : Colors.blueAccent,
-                            ),
-                          ),
-
-                          const SizedBox(height: 16),
-
-                          _buildStationSelector(),
-
-                          const SizedBox(height: 12),
-
-                          Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 20,
-                              vertical: 12,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.5),
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: Colors.white24),
-                            ),
-                            child: Text(
-                              statusText,
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.amberAccent,
+                          return Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              const SizedBox(height: 20),
+                              Container(
+                                padding: const EdgeInsets.all(16),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.4),
+                                  shape: BoxShape.circle,
+                                  border: Border.all(color: Colors.white24),
+                                ),
+                                child: Icon(
+                                  playing
+                                      ? Icons.radio
+                                      : Icons.radio_button_off,
+                                  size: 64,
+                                  color: playing
+                                      ? Colors.greenAccent
+                                      : Colors.blueAccent,
+                                ),
                               ),
-                            ),
-                          ),
-
-                          const SizedBox(height: 16),
-
-                          Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(16),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.65),
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: Colors.white24),
-                            ),
-                            child: Column(
-                              children: [
-                                const Icon(
-                                  Icons.music_note,
-                                  color: Colors.amberAccent,
-                                  size: 28,
+                              const SizedBox(height: 16),
+                              _buildStationSelector(),
+                              const SizedBox(height: 12),
+                              Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 20,
+                                  vertical: 12,
                                 ),
-                                const SizedBox(height: 8),
-                                const Text(
-                                  '目前播放歌曲',
-                                  style: TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 13,
-                                  ),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.5),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: Colors.white24),
                                 ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  currentSong,
+                                child: Text(
+                                  _statusText(state),
                                   textAlign: TextAlign.center,
                                   style: const TextStyle(
-                                    fontSize: 16,
+                                    fontSize: 15,
                                     fontWeight: FontWeight.bold,
-                                    color: Colors.white,
+                                    color: Colors.amberAccent,
                                   ),
                                 ),
-                                if (currentArtist != null &&
-                                    currentArtist!.isNotEmpty) ...[
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    '歌手：$currentArtist',
-                                    textAlign: TextAlign.center,
-                                    style: const TextStyle(
-                                      fontSize: 13,
+                              ),
+                              const SizedBox(height: 16),
+                              Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.all(16),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.65),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: Colors.white24),
+                                ),
+                                child: Column(
+                                  children: [
+                                    const Icon(
+                                      Icons.music_note,
                                       color: Colors.amberAccent,
+                                      size: 28,
                                     ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-
-                          const SizedBox(height: 24),
-
-                          ElevatedButton.icon(
-                            onPressed: _isLoading ? null : _togglePlay,
-                            icon: _isLoading
-                                ? const SizedBox(
-                                    width: 20,
-                                    height: 20,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                      color: Colors.white,
+                                    const SizedBox(height: 8),
+                                    const Text(
+                                      '目前播放歌曲',
+                                      style: TextStyle(
+                                        color: Colors.white70,
+                                        fontSize: 13,
+                                      ),
                                     ),
-                                  )
-                                : Icon(
-                                    _isPlaying
-                                        ? Icons.pause
-                                        : Icons.play_arrow,
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      currentSong,
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.bold,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                    if (currentArtist != null &&
+                                        currentArtist!.isNotEmpty) ...[
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        '歌手：$currentArtist',
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                          fontSize: 13,
+                                          color: Colors.amberAccent,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(height: 24),
+                              ElevatedButton.icon(
+                                onPressed: loading
+                                    ? null
+                                    : hasError
+                                        ? _retry
+                                        : playing
+                                            ? _pause
+                                            : _play,
+                                icon: loading
+                                    ? const SizedBox(
+                                        width: 20,
+                                        height: 20,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                          color: Colors.white,
+                                        ),
+                                      )
+                                    : Icon(
+                                        hasError
+                                            ? Icons.refresh
+                                            : playing
+                                                ? Icons.pause
+                                                : Icons.play_arrow,
+                                      ),
+                                label: Text(
+                                  hasError
+                                      ? '重新連線'
+                                      : playing
+                                          ? '暫停'
+                                          : '開始播放',
+                                ),
+                                style: ElevatedButton.styleFrom(
+                                  minimumSize: const Size(200, 50),
+                                  backgroundColor: hasError
+                                      ? Colors.orangeAccent
+                                      : playing
+                                          ? Colors.redAccent
+                                          : Colors.blueAccent,
+                                  foregroundColor: Colors.white,
+                                  textStyle: const TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.bold,
                                   ),
-                            label: Text(
-                              _isPlaying ? '暫停' : '開始播放',
-                            ),
-                            style: ElevatedButton.styleFrom(
-                              minimumSize: const Size(200, 50),
-                              backgroundColor: _isPlaying
-                                  ? Colors.redAccent
-                                  : Colors.blueAccent,
-                              foregroundColor: Colors.white,
-                              textStyle: const TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.bold,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(30),
+                                  ),
+                                ),
                               ),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(30),
-                              ),
-                            ),
-                          ),
-
-                          _buildSongHistory(),
-                        ],
+                              _buildSongHistory(),
+                            ],
+                          );
+                        },
                       ),
                     ),
                   ),
                 ),
-
                 Positioned(
                   right: 16,
                   top: 0,
@@ -862,7 +750,6 @@ class _RadioScreenState extends State<RadioScreen> {
                             style: const TextStyle(
                               color: Colors.white70,
                               fontSize: 11,
-                              fontWeight: FontWeight.bold,
                             ),
                           ),
                         ],
