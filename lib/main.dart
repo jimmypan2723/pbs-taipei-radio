@@ -4,7 +4,6 @@ import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
-import 'package:just_audio/just_audio.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:volume_controller/volume_controller.dart';
@@ -190,7 +189,7 @@ class _RadioScreenState extends State<RadioScreen> {
 
   void _listenMediaItem() {
     _mediaItemSub = _audioHandler.mediaItem.listen((item) {
-      if (item == null) return;
+      if (item == null || item.extras?['nowPlaying'] != true) return;
       final candidate = item.artist != null && item.artist!.isNotEmpty
           ? '${item.artist} - ${item.title}'
           : item.title;
@@ -282,8 +281,14 @@ class _RadioScreenState extends State<RadioScreen> {
       currentSong = '等待歌曲資訊...';
       currentArtist = null;
     });
-    // 若你的 RadioAudioHandler 有自訂切台方法，可在此呼叫並傳入 _currentStation
-    await _play();
+    await _requestNotificationPermission();
+    try {
+      await _audioHandler.switchStation(
+        streamUrl: _currentStation.streamUrl,
+        stationName: _currentStation.name,
+        stationSubtitle: _currentStation.subtitle,
+      );
+    } catch (_) {}
   }
 
   Future<void> _changeSystemVolume(double value) async {

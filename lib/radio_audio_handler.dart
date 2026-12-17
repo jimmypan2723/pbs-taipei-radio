@@ -23,7 +23,11 @@ final MediaItem kStationMediaItem = MediaItem(
 /// background with a media notification (via audio_service).
 class RadioAudioHandler extends BaseAudioHandler {
   RadioAudioHandler() {
-    mediaItem.add(kStationMediaItem);
+    mediaItem.add(_stationMediaItem());
+    _player.icyMetadataStream.listen(
+      _onIcyMetadata,
+      onError: (Object error, StackTrace stackTrace) {},
+    );
     _player.playbackEventStream.listen(
       (_) => _broadcastState(),
       onError: (Object error, StackTrace stackTrace) {
@@ -37,12 +41,60 @@ class RadioAudioHandler extends BaseAudioHandler {
   final AudioPlayer _player = AudioPlayer();
   bool _sourceLoaded = false;
   String? _lastError;
+  String _streamUrl = kStreamUrl;
+  String _stationName = '$kStationNameZh $kStationFrequency';
+  String _stationSubtitle = kStationFullNameZh;
+  String? _nowPlayingTitle;
+  String? _nowPlayingArtist;
+
+  MediaItem _stationMediaItem() => MediaItem(
+        id: _streamUrl,
+        title: _nowPlayingTitle ?? _stationName,
+        artist: _nowPlayingArtist ?? _stationSubtitle,
+        album: _stationName,
+        duration: null,
+        extras: {'isLive': true, 'nowPlaying': _nowPlayingTitle != null},
+      );
+
+  void _onIcyMetadata(IcyMetadata? metadata) {
+    final raw = metadata?.info?.title?.trim();
+    if (raw == null || raw.isEmpty || raw == _stationName) return;
+    final split = raw.indexOf(' - ');
+    final artist = split > 0 ? raw.substring(0, split).trim() : null;
+    final title = split > 0 ? raw.substring(split + 3).trim() : raw;
+    if (title.isEmpty) return;
+    if (title == _nowPlayingTitle && artist == _nowPlayingArtist) return;
+    _nowPlayingTitle = title;
+    _nowPlayingArtist = (artist == null || artist.isEmpty) ? null : artist;
+    mediaItem.add(_stationMediaItem());
+  }
+
+  /// Switch to another station stream, clearing now-playing info.
+  Future<void> switchStation({
+    required String streamUrl,
+    required String stationName,
+    required String stationSubtitle,
+  }) async {
+    if (streamUrl == _streamUrl && _sourceLoaded) {
+      await play();
+      return;
+    }
+    _streamUrl = streamUrl;
+    _stationName = stationName;
+    _stationSubtitle = stationSubtitle;
+    _nowPlayingTitle = null;
+    _nowPlayingArtist = null;
+    _sourceLoaded = false;
+    mediaItem.add(_stationMediaItem());
+    await _player.stop();
+    await play();
+  }
 
   String? get lastError => _lastError;
 
   Future<void> _ensureSourceLoaded() async {
     if (_sourceLoaded) return;
-    await _player.setUrl(kStreamUrl);
+    await _player.setUrl(_streamUrl);
     _sourceLoaded = true;
   }
 
@@ -77,6 +129,9 @@ class RadioAudioHandler extends BaseAudioHandler {
   Future<void> stop() async {
     await _player.stop();
     _sourceLoaded = false;
+    _nowPlayingTitle = null;
+    _nowPlayingArtist = null;
+    mediaItem.add(_stationMediaItem());
     _lastError = null;
     _broadcastState();
     await super.stop();
